@@ -6,6 +6,11 @@ import { retrieveKnowledge } from '@/lib/ai/knowledge'
 import { generateReply } from '@/lib/ai/generate'
 import { buildSystemPrompt } from '@/lib/ai/defaults'
 import { latestUserMessage } from '@/lib/ai/query'
+import {
+  APPROVED_FIXED_GREETING,
+  enforceSalesReplyPolicy,
+  isParivahanSalesAgent,
+} from '@/lib/ai/sales-policy'
 import { AiError, type ChatMessage } from '@/lib/ai/types'
 import { getT } from '@/lib/i18n/translate'
 
@@ -75,6 +80,12 @@ export async function POST(request: Request) {
       )
     }
 
+    const isParivahanPolicy = isParivahanSalesAgent(config.systemPrompt)
+    const hasPriorAssistant = messages.some((m) => m.role === 'assistant')
+    if (isParivahanPolicy && !hasPriorAssistant) {
+      return NextResponse.json({ reply: APPROVED_FIXED_GREETING, handoff: false })
+    }
+
     const knowledge = await retrieveKnowledge(
       supabase,
       accountId,
@@ -88,7 +99,15 @@ export async function POST(request: Request) {
     })
 
     const { text, handoff } = await generateReply({ config, systemPrompt, messages })
-    return NextResponse.json({ reply: text, handoff })
+    const finalReply = handoff
+      ? text
+      : enforceSalesReplyPolicy({
+          systemPrompt: config.systemPrompt,
+          history: messages,
+          generatedText: text,
+          isOngoingConversation: hasPriorAssistant,
+        })
+    return NextResponse.json({ reply: finalReply, handoff })
   } catch (err) {
     if (err instanceof AiError) {
       return NextResponse.json(

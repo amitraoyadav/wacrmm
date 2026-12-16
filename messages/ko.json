@@ -527,6 +527,8 @@
     },
     "aiBanner": {
       "pausedTitle": "이 대화에서 AI 어시스턴트가 일시 중지됨",
+      "capReachedTitle": "이 대화에서 AI 어시스턴트 응답 한도({count}/{max})에 도달했습니다",
+      "suppressedTitle": "활성 자동화가 응답하는 동안 AI 어시스턴트가 일시 중지되었습니다",
       "activeText": "AI 어시스턴트가 자동으로 응답 중입니다",
       "takeOver": "직접 처리",
       "resume": "AI 재개",

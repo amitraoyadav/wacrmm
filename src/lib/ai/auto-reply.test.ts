@@ -12,12 +12,13 @@ const h = vi.hoisted(() => ({
   sendTypingIndicator: vi.fn(),
   state: {
     conv: null as Record<string, unknown> | null,
-    autoResponders: [] as { id: string }[],
+    autoResponders: [] as Record<string, unknown>[],
     claim: true as boolean,
     updatePayload: null as Record<string, unknown> | null,
     updates: [] as { payload: Record<string, unknown>; isNull: string[] }[],
     rpcCalls: [] as { name: string; args: unknown }[],
     latestInbound: [] as { message_id: string }[],
+    priorOutbound: [] as { id: string }[],
   },
 }))
 
@@ -47,12 +48,20 @@ vi.mock('./admin-client', () => ({
         return chain
       }
       if (table === 'messages') {
+        let senderInFilter: string[] | null = null
         const chain = {
           select: () => chain,
           eq: () => chain,
+          in: (_col: string, vals: string[]) => {
+            senderInFilter = vals
+            return chain
+          },
           order: () => chain,
           limit: () =>
-            Promise.resolve({ data: h.state.latestInbound, error: null }),
+            Promise.resolve({
+              data: senderInFilter ? h.state.priorOutbound : h.state.latestInbound,
+              error: null,
+            }),
         }
         return chain
       }
@@ -124,6 +133,7 @@ beforeEach(() => {
   h.state.updates = []
   h.state.rpcCalls = []
   h.state.latestInbound = [{ message_id: 'wamid.inbound-1' }]
+  h.state.priorOutbound = []
   h.loadAiConfig.mockResolvedValue(aiConfig())
   h.buildConversationContext.mockResolvedValue([{ role: 'user', content: 'hi' }])
   h.retrieveKnowledge.mockResolvedValue([])
@@ -362,5 +372,226 @@ describe('dispatchInboundToAiReply — handoff', () => {
     expect(pause?.isNull).toEqual([])
     expect(assign?.payload).toEqual({ assigned_agent_id: 'agent-7' })
     expect(assign?.isNull).toEqual(['assigned_agent_id'])
+  })
+})
+
+import {
+  APPROVED_FIXED_GREETING,
+  COMPLETE_PROCESS_MESSAGE,
+  PICKUP_CONFIRMATION_QUESTION,
+  SHORT_LIFETIME_MISUSE_PROTECTION,
+  SHORT_PRICE_OBJECTION_RESPONSE,
+} from './sales-policy'
+import { PARIVAHAN_MERGED_SYSTEM_PROMPT } from './parivahan-prompt'
+
+describe('dispatchInboundToAiReply — Parivahan sales policy integration', () => {
+  it('sends ONLY the exact approved greeting on the first inbound message without calling the LLM', async () => {
+    h.loadAiConfig.mockResolvedValue(
+      aiConfig({ systemPrompt: PARIVAHAN_MERGED_SYSTEM_PROMPT }),
+    )
+    h.buildConversationContext.mockResolvedValue([
+      { role: 'user', content: 'Honda Activa in Noida' },
+    ])
+    h.state.priorOutbound = []
+
+    await dispatchInboundToAiReply(ARGS)
+
+    expect(h.generateReply).not.toHaveBeenCalled()
+    expect(h.state.rpcCalls).toEqual([
+      {
+        name: 'claim_ai_reply_slot',
+        args: { conversation_id: 'conv-1', max_replies: 3 },
+      },
+    ])
+    expect(h.engineSendText).toHaveBeenCalledTimes(1)
+    expect(h.engineSendText).toHaveBeenCalledWith(
+      expect.objectContaining({
+        conversationId: 'conv-1',
+        text: APPROVED_FIXED_GREETING,
+        aiGenerated: true,
+      }),
+    )
+  })
+
+  it('does not repeat greeting when a prior non-text outbound message exists and remembers turn-1 model+location', async () => {
+    h.loadAiConfig.mockResolvedValue(
+      aiConfig({ systemPrompt: PARIVAHAN_MERGED_SYSTEM_PROMPT }),
+    )
+    h.state.priorOutbound = [{ id: 'prior-template-or-image-msg' }]
+    h.buildConversationContext.mockResolvedValue([
+      { role: 'user', content: 'Honda Activa in Noida' },
+      { role: 'assistant', content: APPROVED_FIXED_GREETING },
+      { role: 'user', content: 'Price batao' },
+    ])
+    h.generateReply.mockResolvedValue({
+      text: 'Sir, aapki Honda Activa ke liye hamara best approved scrap offer ₹4,000 hai. 😊',
+      handoff: false,
+    })
+
+    await dispatchInboundToAiReply(ARGS)
+
+    expect(h.generateReply).toHaveBeenCalledTimes(1)
+    const sentText = h.engineSendText.mock.calls[0][0].text as string
+    expect(sentText).not.toContain('Welcome to Parivahan Scrappers')
+    expect(sentText).toContain('₹4,000')
+    expect(sentText).toContain(COMPLETE_PROCESS_MESSAGE)
+    expect(sentText).toContain(SHORT_LIFETIME_MISUSE_PROTECTION)
+    expect(sentText).toContain(PICKUP_CONFIRMATION_QUESTION)
+    expect(sentText.indexOf(COMPLETE_PROCESS_MESSAGE)).toBeLessThan(
+      sentText.indexOf(SHORT_LIFETIME_MISUSE_PROTECTION),
+    )
+    expect(sentText.indexOf(SHORT_LIFETIME_MISUSE_PROTECTION)).toBeLessThan(
+      sentText.indexOf(PICKUP_CONFIRMATION_QUESTION),
+    )
+  })
+
+  it('blocks the old long objection message in live auto-reply and sends the short response instead', async () => {
+    h.loadAiConfig.mockResolvedValue(
+      aiConfig({ systemPrompt: PARIVAHAN_MERGED_SYSTEM_PROMPT }),
+    )
+    h.state.priorOutbound = [{ id: 'prior-bot-msg' }]
+    h.buildConversationContext.mockResolvedValue([
+      { role: 'user', content: 'Kabadi wala ₹5,000 de raha hai' },
+    ])
+    h.generateReply.mockResolvedValue({
+      text: 'Sir, meri aapse ek request hai. Sirf ₹500–₹1,000 zyada milne ke chakkar mein apni vehicle kisi unknown scrapper ya kabadi wale ko mat dijiye.',
+      handoff: false,
+    })
+
+    await dispatchInboundToAiReply(ARGS)
+
+    expect(h.engineSendText).toHaveBeenCalledWith(
+      expect.objectContaining({
+        text: SHORT_PRICE_OBJECTION_RESPONSE,
+      }),
+    )
+  })
+})
+
+describe('dispatchInboundToAiReply — phase 4 regressions (cap 20, automations, media context, skip logs)', () => {
+  it('continues replying beyond 2 messages up to limit 20 and stops cleanly at 20 with structured log', async () => {
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {})
+    h.loadAiConfig.mockResolvedValue(
+      aiConfig({ autoReplyMaxPerConversation: 20 }),
+    )
+    h.state.conv = {
+      assigned_agent_id: null,
+      ai_autoreply_disabled: false,
+      ai_reply_count: 2,
+    }
+    await dispatchInboundToAiReply(ARGS)
+    expect(h.engineSendText).toHaveBeenCalledTimes(1)
+
+    h.engineSendText.mockClear()
+    h.state.conv = {
+      assigned_agent_id: null,
+      ai_autoreply_disabled: false,
+      ai_reply_count: 19,
+    }
+    await dispatchInboundToAiReply(ARGS)
+    expect(h.engineSendText).toHaveBeenCalledTimes(1)
+
+    h.engineSendText.mockClear()
+    h.state.conv = {
+      assigned_agent_id: null,
+      ai_autoreply_disabled: false,
+      ai_reply_count: 20,
+    }
+    await dispatchInboundToAiReply(ARGS)
+    expect(h.engineSendText).not.toHaveBeenCalled()
+    expect(info).toHaveBeenCalledWith(
+      '[ai auto-reply] skipped',
+      expect.objectContaining({
+        reason: 'reply_cap_reached',
+        aiReplyCount: 20,
+        maxReplies: 20,
+      }),
+    )
+    info.mockRestore()
+  })
+
+  it('does NOT suppress AI replies when an active new_message_received automation is a delayed follow-up (wait first)', async () => {
+    h.state.autoResponders = [
+      {
+        id: '3419854e-42e9-462b-9afd-32c980042be3',
+        trigger_type: 'new_message_received',
+        automation_steps: [
+          { id: 'step-wait', position: 0, step_type: 'wait' },
+          { id: 'step-send', position: 1, step_type: 'send_message' },
+        ],
+      },
+    ]
+    await dispatchInboundToAiReply(ARGS)
+    expect(h.generateReply).toHaveBeenCalledTimes(1)
+    expect(h.engineSendText).toHaveBeenCalledTimes(1)
+  })
+
+  it('still suppresses duplicate AI replies when an active automation sends an immediate customer response', async () => {
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {})
+    h.state.autoResponders = [
+      {
+        id: 'auto-immediate-1',
+        trigger_type: 'new_message_received',
+        automation_steps: [
+          { id: 'step-send', position: 0, step_type: 'send_message' },
+        ],
+      },
+    ]
+    await dispatchInboundToAiReply(ARGS)
+    expect(h.generateReply).not.toHaveBeenCalled()
+    expect(h.engineSendText).not.toHaveBeenCalled()
+    expect(info).toHaveBeenCalledWith(
+      '[ai auto-reply] skipped',
+      expect.objectContaining({
+        reason: 'suppressed_by_automation',
+        automationIds: ['auto-immediate-1'],
+      }),
+    )
+    info.mockRestore()
+  })
+
+  it('evaluates keyword_match immediate responders against inboundMessageText', async () => {
+    h.state.autoResponders = [
+      {
+        id: 'auto-kw-1',
+        trigger_type: 'keyword_match',
+        trigger_config: { keywords: ['menu'], match_type: 'contains' },
+        automation_steps: [{ id: 's1', position: 0, step_type: 'send_message' }],
+      },
+    ]
+
+    await dispatchInboundToAiReply({ ...ARGS, inboundMessageText: 'Activa Noida' })
+    expect(h.engineSendText).toHaveBeenCalledTimes(1)
+
+    h.engineSendText.mockClear()
+    await dispatchInboundToAiReply({ ...ARGS, inboundMessageText: 'menu' })
+    expect(h.engineSendText).not.toHaveBeenCalled()
+  })
+
+  it('includes media-awareness guidance in the system prompt so image placeholders do not trigger false handoff', async () => {
+    h.loadAiConfig.mockResolvedValue(
+      aiConfig({ systemPrompt: PARIVAHAN_MERGED_SYSTEM_PROMPT, autoReplyMaxPerConversation: 20 }),
+    )
+    h.state.priorOutbound = [{ id: 'prior-greeting' }]
+    h.buildConversationContext.mockResolvedValue([
+      { role: 'assistant', content: APPROVED_FIXED_GREETING },
+      { role: 'user', content: '[Customer sent an image — image content is not available to inspect]' },
+      { role: 'user', content: 'Honda Activa Noida' },
+    ])
+    h.generateReply.mockResolvedValue({
+      text: 'Sir, aapki Honda Activa ke liye hamara best approved scrap offer ₹4,000 hai. 😊',
+      handoff: false,
+    })
+
+    await dispatchInboundToAiReply({ ...ARGS, channelId: '733ee302-1bc2-4d24-bb17-0c94a80a51d7' })
+
+    const passedPrompt = h.generateReply.mock.calls[0][0].systemPrompt as string
+    expect(passedPrompt).toContain('media placeholder')
+    expect(h.state.updatePayload?.ai_autoreply_disabled).not.toBe(true)
+    expect(h.engineSendText).toHaveBeenCalledWith(
+      expect.objectContaining({
+        channelId: '733ee302-1bc2-4d24-bb17-0c94a80a51d7',
+      }),
+    )
   })
 })

@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   AI_ACCOUNT_STATUS_TTL_MS,
   fetchAiAccountStatus,
+  fetchAiThreadStatus,
   invalidateAiAccountStatus,
 } from './account-status-cache'
 
@@ -60,5 +61,23 @@ describe('fetchAiAccountStatus', () => {
     expect(await fetchAiAccountStatus('b', fetchImpl, now)).toEqual({ autoReplyOn: false })
     expect(await fetchAiAccountStatus('a', fetchImpl, now)).toEqual({ autoReplyOn: true })
     expect(fetchImpl).toHaveBeenCalledTimes(3)
+  })
+
+  it('returns maxRepliesPerConversation and suppressedByAutomation via fetchAiThreadStatus', async () => {
+    const fetchImpl = vi.fn(async () =>
+      configResponse({
+        configured: true,
+        is_active: true,
+        auto_reply_enabled: true,
+        auto_reply_max_per_conversation: 20,
+        auto_reply_suppressed_by_automation: true,
+      }),
+    ) as unknown as typeof fetch
+
+    expect(await fetchAiThreadStatus('acc-20', fetchImpl, now)).toEqual({
+      autoReplyOn: true,
+      maxRepliesPerConversation: 20,
+      suppressedByAutomation: true,
+    })
   })
 })

@@ -527,6 +527,8 @@
     },
     "aiBanner": {
       "pausedTitle": "AI assistant is paused here",
+      "capReachedTitle": "AI assistant reached the reply limit ({count}/{max}) for this chat",
+      "suppressedTitle": "AI assistant is paused while an active automation replies",
       "activeText": "AI assistant is replying automatically",
       "takeOver": "Take over",
       "resume": "Resume AI",

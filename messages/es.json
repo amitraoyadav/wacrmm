@@ -527,6 +527,8 @@
     },
     "aiBanner": {
       "pausedTitle": "El asistente de IA está en pausa aquí",
+      "capReachedTitle": "El asistente de IA alcanzó el límite de respuestas ({count}/{max}) en este chat",
+      "suppressedTitle": "El asistente de IA está en pausa mientras una automatización activa responde",
       "activeText": "El asistente de IA está respondiendo automáticamente",
       "takeOver": "Tomar el control",
       "resume": "Reanudar IA",

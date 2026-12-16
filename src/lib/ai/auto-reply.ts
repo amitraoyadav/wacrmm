@@ -11,6 +11,13 @@ import {
   engineSendText,
   loadAccountMetaCredentials,
 } from '@/lib/flows/meta-send'
+import {
+  APPROVED_FIXED_GREETING,
+  enforceSalesReplyPolicy,
+  hasPriorOutboundReply,
+  isParivahanSalesAgent,
+} from './sales-policy'
+import { findSuppressingAutoResponders } from './automation-suppression'
 import { sendTypingIndicator } from '@/lib/whatsapp/meta-api'
 import { checkRateLimit, RATE_LIMITS } from '@/lib/rate-limit'
 
@@ -26,8 +33,14 @@ interface DispatchArgs {
    *  a typing indicator (which also marks it read) is shown while the
    *  reply is generated. Optional so older callers keep working. */
   inboundMessageId?: string
+  /** Inbound text that triggered this dispatch (used to evaluate keyword_match automations accurately). */
+  inboundMessageText?: string
   /** Originating channel when inbound arrived on `whatsapp_channels` (null for legacy `whatsapp_config`). */
   channelId?: string | null
+}
+
+function logSkip(reason: string, meta: Record<string, unknown>): void {
+  console.info('[ai auto-reply] skipped', { reason, ...meta })
 }
 
 /**
@@ -58,6 +71,7 @@ export async function dispatchInboundToAiReply(
     contactId,
     configOwnerUserId,
     inboundMessageId,
+    inboundMessageText,
     channelId,
   } = args
 
@@ -65,39 +79,75 @@ export async function dispatchInboundToAiReply(
     const db = supabaseAdmin()
 
     const config = await loadAiConfig(db, accountId)
-    if (!config || !config.autoReplyEnabled) return
+    if (!config) {
+      logSkip('config_missing', { accountId, conversationId })
+      return
+    }
+    if (!config.autoReplyEnabled) {
+      logSkip('auto_reply_disabled_account', { accountId, conversationId })
+      return
+    }
 
-    // Deterministic, user-configured responders win over the LLM — the
-    // caller already excludes messages a Flow consumed. Message-level
-    // automations (`new_message_received` / `keyword_match`) are
-    // dispatched independently for this same inbound and may send their
-    // own reply, so if the account has any active one we stand down to
-    // avoid double-texting the customer. (Relationship triggers like
-    // `first_inbound_message` don't count — they're not per-message
-    // auto-responders.)
-    const { data: autoResponders } = await db
-      .from('automations')
-      .select('id')
-      .eq('account_id', accountId)
-      .eq('is_active', true)
-      .in('trigger_type', ['new_message_received', 'keyword_match'])
-      .limit(1)
-    if (autoResponders && autoResponders.length > 0) return
+    // Deterministic, user-configured immediate responders win over the LLM —
+    // the caller already excludes messages a Flow consumed. Delayed follow-up
+    // automations (e.g. `wait` -> `send_message`) and non-messaging
+    // automations (tagging, field updates, webhooks) must NOT suppress AI
+    // replies; only active responders that send a customer-facing message
+    // synchronously on receipt stand down AI to avoid double-texting.
+    const suppressingAutoResponders = await findSuppressingAutoResponders(
+      db,
+      accountId,
+      { inboundMessageText },
+    )
+    if (suppressingAutoResponders.length > 0) {
+      logSkip('suppressed_by_automation', {
+        accountId,
+        conversationId,
+        automationIds: suppressingAutoResponders.map((a) => a.id),
+        triggerTypes: suppressingAutoResponders.map((a) => a.triggerType),
+      })
+      return
+    }
 
     const { data: conv, error: convErr } = await db
       .from('conversations')
       .select('assigned_agent_id, ai_autoreply_disabled, ai_reply_count')
       .eq('id', conversationId)
       .maybeSingle()
-    if (convErr || !conv) return
-    if (conv.assigned_agent_id) return // a human owns this thread
-    if (conv.ai_autoreply_disabled) return // handed off / turned off here
+    if (convErr) {
+      console.error('[ai auto-reply] conversation lookup failed:', convErr)
+      logSkip('conversation_lookup_failed', { accountId, conversationId })
+      return
+    }
+    if (!conv) {
+      logSkip('conversation_not_found', { accountId, conversationId })
+      return
+    }
+    if (conv.assigned_agent_id) {
+      logSkip('assigned_to_human', { accountId, conversationId })
+      return // a human owns this thread
+    }
+    if (conv.ai_autoreply_disabled) {
+      logSkip('disabled_on_conversation', { accountId, conversationId })
+      return // handed off / turned off here
+    }
     // Cheap early-out; the authoritative cap check is the atomic claim
     // below (this read can race a concurrent inbound).
-    if (conv.ai_reply_count >= config.autoReplyMaxPerConversation) return
+    if (conv.ai_reply_count >= config.autoReplyMaxPerConversation) {
+      logSkip('reply_cap_reached', {
+        accountId,
+        conversationId,
+        aiReplyCount: conv.ai_reply_count,
+        maxReplies: config.autoReplyMaxPerConversation,
+      })
+      return
+    }
 
     const messages = await buildConversationContext(db, conversationId)
-    if (messages.length === 0) return
+    if (messages.length === 0) {
+      logSkip('empty_context', { accountId, conversationId })
+      return
+    }
 
     // Account-wide throttle on the shared BYO key. The per-conversation
     // cap bounds one thread; this bounds a burst across many threads (a
@@ -112,6 +162,7 @@ export async function dispatchInboundToAiReply(
       console.warn(
         `[ai auto-reply] account ${accountId} hit the per-account rate limit — skipping this inbound.`,
       )
+      logSkip('account_rate_limited', { accountId, conversationId })
       return
     }
 
@@ -123,6 +174,61 @@ export async function dispatchInboundToAiReply(
     // best-effort: a failed indicator must never cost us the reply.
     if (inboundMessageId) {
       await showTypingIndicator(db, accountId, inboundMessageId, channelId, conversationId)
+    }
+
+    const isParivahanPolicy = isParivahanSalesAgent(config.systemPrompt)
+    const priorOutbound = isParivahanPolicy
+      ? (conv.ai_reply_count ?? 0) > 0 || (await hasPriorOutboundReply(db, conversationId))
+      : true
+
+    // First incoming message for a new customer under Parivahan policy:
+    // send ONLY the exact approved greeting verbatim without LLM rewriting.
+    // Any vehicle model/location already in message #1 stays in DB history
+    // so the next turn quotes immediately without re-asking.
+    if (isParivahanPolicy && !priorOutbound) {
+      if (
+        inboundMessageId &&
+        (await hasNewerInbound(db, conversationId, inboundMessageId))
+      ) {
+        logSkip('newer_inbound_arrived', {
+          accountId,
+          conversationId,
+          stage: 'greeting',
+        })
+        return
+      }
+
+      const { data: claimed, error: claimErr } = await db.rpc(
+        'claim_ai_reply_slot',
+        {
+          conversation_id: conversationId,
+          max_replies: config.autoReplyMaxPerConversation,
+        },
+      )
+      if (claimErr) {
+        console.error('[ai auto-reply] claim_ai_reply_slot failed:', claimErr)
+        return
+      }
+      if (claimed !== true) {
+        logSkip('claim_slot_refused', {
+          accountId,
+          conversationId,
+          maxReplies: config.autoReplyMaxPerConversation,
+          stage: 'greeting',
+        })
+        return
+      }
+
+      await engineSendText({
+        accountId,
+        userId: configOwnerUserId,
+        conversationId,
+        contactId,
+        text: APPROVED_FIXED_GREETING,
+        aiGenerated: true,
+        channelId,
+      })
+      return
     }
 
     // Ground the reply in the account's knowledge base (best-effort).
@@ -167,6 +273,12 @@ export async function dispatchInboundToAiReply(
       // and (c) leave a short internal note so whoever picks it up has
       // context. Assigning fires the `on_conversation_assigned` trigger,
       // which notifies the agent.
+      logSkip('handoff_triggered', {
+        accountId,
+        conversationId,
+        trigger: handoff ? 'model_handoff' : 'empty_reply',
+        replyCount: conv.ai_reply_count ?? 0,
+      })
       const summary = buildHandoffSummary({
         messages,
         replyCount: conv.ai_reply_count ?? 0,
@@ -191,6 +303,11 @@ export async function dispatchInboundToAiReply(
       inboundMessageId &&
       (await hasNewerInbound(db, conversationId, inboundMessageId))
     ) {
+      logSkip('newer_inbound_arrived', {
+        accountId,
+        conversationId,
+        stage: 'generated_reply',
+      })
       return
     }
 
@@ -214,14 +331,29 @@ export async function dispatchInboundToAiReply(
       console.error('[ai auto-reply] claim_ai_reply_slot failed:', claimErr)
       return
     }
-    if (claimed !== true) return
+    if (claimed !== true) {
+      logSkip('claim_slot_refused', {
+        accountId,
+        conversationId,
+        maxReplies: config.autoReplyMaxPerConversation,
+        stage: 'generated_reply',
+      })
+      return
+    }
+
+    const finalText = enforceSalesReplyPolicy({
+      systemPrompt: config.systemPrompt,
+      history: messages,
+      generatedText: text,
+      isOngoingConversation: true,
+    })
 
     await engineSendText({
       accountId,
       userId: configOwnerUserId,
       conversationId,
       contactId,
-      text,
+      text: finalText,
       aiGenerated: true,
       channelId,
     })

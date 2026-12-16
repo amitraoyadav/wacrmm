@@ -11,6 +11,7 @@ import { embedTexts } from '@/lib/ai/embeddings'
 import { AiError, type AiProvider } from '@/lib/ai/types'
 import { normalizeOpenAiCompatibleBaseUrl } from '@/lib/ai/providers/openai-compatible'
 import { canReuseStoredAiKey } from '@/lib/ai/stored-key'
+import { findSuppressingAutoResponders } from '@/lib/ai/automation-suppression'
 import { getT } from '@/lib/i18n/translate'
 
 const t = getT('Api')
@@ -49,6 +50,9 @@ export async function GET() {
     }
 
     if (!data) return NextResponse.json({ configured: false })
+    const suppressing = await findSuppressingAutoResponders(supabase, accountId, {
+      accountWideOnly: true,
+    })
     // The keys are selected only to derive the has_* flags; neither is
     // returned to the client.
     const { api_key, embeddings_api_key, ...safe } = data
@@ -56,6 +60,7 @@ export async function GET() {
       configured: true,
       has_key: !!api_key,
       has_embeddings_key: !!embeddings_api_key,
+      auto_reply_suppressed_by_automation: suppressing.length > 0,
       ...safe,
     })
   } catch (err) {
